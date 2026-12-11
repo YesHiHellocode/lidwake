@@ -1,0 +1,4 @@
+# build výstupy — stavia sa lokálne cez menubar/build.sh
+menubar/LidWake.app/
+menubar/lidwake-menu
+.DS_Store

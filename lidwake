@@ -1,0 +1,238 @@
+#!/bin/bash
+#
+# lidwake — drž MacBook hore aj so zaklapnutým vekom, na presne zadaný čas.
+#
+# Amphetamine toto nevie: je sandboxovaná App Store aplikácia a vie držať
+# len IOPMAssertion (= idle sleep). Clamshell sleep pri zaklapnutí veka
+# zastaví jedine `pmset disablesleep`, ktorý vyžaduje root.
+#
+# Jediná poistka je teplotná — pri prehrievaní sa uspávanie vráti späť.
+# Napájanie sa nerieši, na batérii to beží rovnako ako na nabíjačke.
+
+set -euo pipefail
+
+STATE="/var/run/lidwake.state"
+STRIKES="/var/run/lidwake.thermal"
+LOG="/var/log/lidwake.log"
+PMSET="/usr/bin/pmset"
+THERMAL="/usr/local/bin/lidwake-thermal"
+SELF="/usr/local/bin/lidwake"
+
+# Koľko po sebe idúcich "serious" meraní (à 30 s) znamená vypnutie.
+# 3 × 30 s = 90 s, aby jednorazový špic pri kompilácii nezhodil session.
+THERMAL_STRIKES=3
+
+log() {
+  printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null || true
+}
+
+sleep_disabled() { "$PMSET" -g | grep -q 'SleepDisabled[[:space:]]*1'; }
+disable_sleep()  { "$PMSET" -a disablesleep 1 >/dev/null 2>&1; }
+enable_sleep()   { "$PMSET" -a disablesleep 0 >/dev/null 2>&1; }
+
+thermal_state() {
+  if [ -x "$THERMAL" ]; then "$THERMAL" 2>/dev/null || echo unknown
+  else echo unknown; fi
+}
+
+thermal_label() {
+  case "$1" in
+    nominal)  echo "v norme" ;;
+    fair)     echo "mierne zvýšená" ;;
+    serious)  echo "vysoká ⚠️" ;;
+    critical) echo "kritická 🔥" ;;
+    *)        echo "neznáma" ;;
+  esac
+}
+
+hms() { printf '%dh %02dm' $(( $1 / 3600 )) $(( ($1 % 3600) / 60 )); }
+
+usage() {
+  cat <<'USAGE'
+lidwake — notebook sa neuspí ani po zaklapnutí veka, na zadaný čas.
+
+POUŽITIE
+  lidwake 2h                 drž hore 2 hodiny
+  lidwake 90m                drž hore 90 minút
+  lidwake 45                 drž hore 45 minút (číslo bez jednotky = minúty)
+  lidwake 1h30m              kombinácia
+  lidwake until 23:00        drž hore do 23:00
+  lidwake off                vypni hneď, vráť normálne uspávanie
+  lidwake status             koľko ešte ostáva + teplota
+
+POISTKY
+  Povinná expirácia — nedá sa zapnúť "navždy".
+  Teplotná ochrana — pri thermal pressure "critical" sa uspávanie vráti
+  okamžite, pri "serious" po 90 sekundách. Watchdog kontroluje každých 30 s.
+
+  Napájanie sa nerieši. Na batérii to beží rovnako ako na nabíjačke,
+  takže si sám strážiš, či ti to dáva zmysel.
+USAGE
+}
+
+parse_duration() {
+  local s
+  s="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$s" =~ ^([0-9]+)$ ]];            then echo $(( ${BASH_REMATCH[1]} * 60 )); return 0; fi
+  if [[ "$s" =~ ^([0-9]+)h$ ]];           then echo $(( ${BASH_REMATCH[1]} * 3600 )); return 0; fi
+  if [[ "$s" =~ ^([0-9]+)m$ ]];           then echo $(( ${BASH_REMATCH[1]} * 60 )); return 0; fi
+  if [[ "$s" =~ ^([0-9]+)h([0-9]+)m?$ ]]; then echo $(( ${BASH_REMATCH[1]} * 3600 + ${BASH_REMATCH[2]} * 60 )); return 0; fi
+  return 1
+}
+
+parse_until() {
+  local hhmm="$1" today target now
+  [[ "$hhmm" =~ ^([0-9]{1,2}):([0-9]{2})$ ]] || return 1
+  today="$(date '+%Y-%m-%d')"
+  target="$(date -j -f '%Y-%m-%d %H:%M' "$today $hhmm" '+%s' 2>/dev/null)" || return 1
+  now="$(date '+%s')"
+  [ "$target" -le "$now" ] && target=$(( target + 86400 ))
+  echo $(( target - now ))
+}
+
+cmd_status() {
+  local t; t="$(thermal_state)"
+  if [ ! -f "$STATE" ]; then
+    if sleep_disabled; then
+      echo "⚠️  Sleep je vypnutý, ale bez expirácie (osirelý stav)."
+      echo "    Sprav poriadok: lidwake off"
+    else
+      echo "💤 lidwake: neaktívny — notebook sa pri zaklapnutí normálne uspí."
+    fi
+    echo "🌡  Teplota: $(thermal_label "$t")"
+    return 0
+  fi
+  local expiry started now remain
+  expiry=0; started=0
+  . "$STATE"
+  now="$(date '+%s')"
+  remain=$(( expiry - now ))
+  if [ "$remain" -le 0 ]; then
+    echo "⏰ lidwake: čas vypršal — watchdog to do 30 s vráti späť."
+  else
+    echo "☕ lidwake: AKTÍVNY — ostáva $(hms "$remain")  (do $(date -r "$expiry" '+%H:%M'))"
+  fi
+  echo "🌡  Teplota: $(thermal_label "$t")"
+}
+
+cmd_on() {
+  local secs="$1" expiry t
+  t="$(thermal_state)"
+  if [ "$t" = "critical" ]; then
+    echo "🔥 Notebook je práve kriticky prehriaty — teraz to zapínať nebudem."
+    echo "   Nechaj ho vychladnúť a skús znova."
+    exit 1
+  fi
+  disable_sleep
+  if ! sleep_disabled; then
+    echo "❌ pmset nastavenie sa neaplikovalo. Skús: sudo pmset -a disablesleep 1"
+    exit 1
+  fi
+  expiry=$(( $(date '+%s') + secs ))
+  printf 'expiry=%s\nstarted=%s\n' "$expiry" "$(date '+%s')" >"$STATE"
+  chmod 644 "$STATE"
+  rm -f "$STRIKES"
+  log "ON $(hms "$secs") → do $(date -r "$expiry" '+%Y-%m-%d %H:%M') (thermal=$t)"
+  echo "☕ Hotovo. Notebook sa neuspí ani po zaklapnutí veka."
+  echo "   Do $(date -r "$expiry" '+%H:%M')  ($(hms "$secs"))"
+  if [ "$t" = "serious" ]; then
+    echo "   ⚠️  Pozor, teplota je už teraz vysoká — ak to potrvá, vypnem to sám."
+  fi
+}
+
+cmd_off() {
+  enable_sleep
+  rm -f "$STATE" "$STRIKES"
+  log "OFF (manuálne)"
+  echo "💤 Späť v normále — notebook sa pri zaklapnutí uspí."
+}
+
+cmd_watchdog() {
+  if [ ! -f "$STATE" ]; then
+    if sleep_disabled; then
+      enable_sleep
+      rm -f "$STRIKES"
+      log "watchdog: osirelý SleepDisabled bez stavu → sleep obnovený"
+    fi
+    return 0
+  fi
+
+  local expiry now t n
+  expiry=0
+  . "$STATE"
+  now="$(date '+%s')"
+
+  # 1) expirácia
+  if [ "$now" -ge "$expiry" ]; then
+    enable_sleep; rm -f "$STATE" "$STRIKES"
+    log "watchdog: čas vypršal → sleep obnovený"
+    return 0
+  fi
+
+  # 2) teplotná poistka
+  t="$(thermal_state)"
+  case "$t" in
+    critical)
+      enable_sleep; rm -f "$STATE" "$STRIKES"
+      log "watchdog: thermal=critical → sleep obnovený (teplotná ochrana)"
+      return 0
+      ;;
+    serious)
+      n=0
+      [ -f "$STRIKES" ] && n="$(cat "$STRIKES" 2>/dev/null || echo 0)"
+      n=$(( n + 1 ))
+      printf '%s\n' "$n" > "$STRIKES"
+      log "watchdog: thermal=serious ($n/$THERMAL_STRIKES)"
+      if [ "$n" -ge "$THERMAL_STRIKES" ]; then
+        enable_sleep; rm -f "$STATE" "$STRIKES"
+        log "watchdog: thermal=serious pretrvával → sleep obnovený (teplotná ochrana)"
+        return 0
+      fi
+      ;;
+    *)
+      rm -f "$STRIKES"
+      ;;
+  esac
+
+  # 3) re-assert, ak niečo nastavenie zhodilo
+  if ! sleep_disabled; then
+    disable_sleep
+    log "watchdog: SleepDisabled bol zhodený → znovu nastavený"
+  fi
+}
+
+# ---- parsovanie argumentov -------------------------------------------------
+CMD="${1:-status}"
+
+case "$CMD" in
+  status)         cmd_status; exit 0 ;;
+  -h|--help|help) usage; exit 0 ;;
+esac
+
+if [ "$(id -u)" -ne 0 ]; then
+  exec /usr/bin/sudo "$SELF" "$@"
+fi
+
+case "$CMD" in
+  watchdog) cmd_watchdog ;;
+  off)      cmd_off ;;
+  until)
+    shift
+    [ $# -ge 1 ] || { echo "❌ Chýba čas, napr: lidwake until 23:00"; exit 1; }
+    SECS="$(parse_until "$1")" || { echo "❌ Nerozumiem času '$1'. Formát: HH:MM"; exit 1; }
+    cmd_on "$SECS"
+    ;;
+  on)
+    shift
+    [ $# -ge 1 ] || { echo "❌ Chýba trvanie, napr: lidwake on 2h"; exit 1; }
+    SECS="$(parse_duration "$1")" || { echo "❌ Nerozumiem trvaniu '$1'. Skús 2h, 90m, 45, 1h30m"; exit 1; }
+    cmd_on "$SECS"
+    ;;
+  *)
+    if SECS="$(parse_duration "$CMD")"; then
+      cmd_on "$SECS"
+    else
+      echo "❌ Nerozumiem '$CMD'."; echo; usage; exit 1
+    fi
+    ;;
+esac
